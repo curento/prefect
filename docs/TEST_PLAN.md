@@ -238,3 +238,116 @@ Before promoting to `production`, confirm no surprises for downstream callers:
 - **Option B — Re-deploy previous immutable tag via GitHub Actions:**
   - Dispatch [Deploy to Cloud Run (Dispatch)](https://github.com/curento/prefect-infra/actions/workflows/deploy-to-cloud-run-dispatch.yaml) on `main` with `environment = production` and `release-tag = <PREVIOUS_DEPLOY_TAG>`.
 - *(Note on DB migrations: if a Prefect upgrade applied forward-only Alembic migrations on Cloud SQL, verify migration backward compatibility or restore from Cloud SQL automated backup before downgrading across minor versions. Within `3.9.x` patch releases, schema changes are additive/compatible.)*
+
+---
+
+## 8. Runbook: Work in `curento/prefect-infra` (Step-by-Step)
+
+Run these steps in order. Each stage must be verified before moving to the next. Replace `<version>` with `3.9.6` (or the version being promoted) and `<RELEASE_TAG>` with the exact tag produced by **Full Release (Dispatch)**.
+
+### 8.0 Record baselines (before any change)
+- [ ] Record the current `development` revision and URL (`ppx-ds-d-core-dc32`) for rollback:
+  ```bash
+  gcloud run services describe prefect \
+    --project=ppx-ds-d-core-dc32 \
+    --region=europe-north1 \
+    --format='value(status.url,status.latestReadyRevisionName)'
+  ```
+  *(Last checked on 2026-12-10: `https://prefect-zimtgu6wda-lz.a.run.app`, revision `prefect-00010-x6g`.)*
+- [ ] Confirm the target image tags exist in Artifact Registry:
+  ```bash
+  gcloud artifacts docker tags list europe-north1-docker.pkg.dev/ppx-prj-c-artifacts-49d7/docker/prefect | grep "<version>"
+  ```
+  Expected: `<version>-python3.11`, `<version>-python3.12`, `<version>-python3.13`. Use `<version>-python3.13` in `prefect-infra`.
+
+### 8.1 Create the feature branch
+- [ ] In your local clone of `curento/prefect-infra`:
+  ```bash
+  git checkout main && git pull
+  git checkout -b upgrade/prefect-<version>
+  ```
+
+### 8.2 Update the server image (`server/Dockerfile`)
+- [ ] Set `FROM` to:
+  ```dockerfile
+  FROM europe-north1-docker.pkg.dev/ppx-prj-c-artifacts-49d7/docker/prefect:<version>-python3.13
+  ```
+- [ ] Keep `"sqlalchemy[asyncio]>=2.0,<2.1"` for this first upgrade. Test removing it separately.
+
+### 8.3 Update the worker image (`worker-gcp/Dockerfile`)
+- [ ] Set `FROM` to the same `...prefect:<version>-python3.13` image.
+- [ ] Pin the Prefect install to match exactly: `"prefect[gcp-iap]==<version>"`. `pip` will not resolve `.postN` versions unless they are pinned explicitly.
+- [ ] *(Optional)* Bump `"prefect-gcp==0.7.0"` (from `3.9.6`) only if worker CVEs require it.
+
+### 8.4 (Optional) Build both images locally
+- [ ] Verify imports and versions before dispatching CI:
+  ```bash
+  docker build --platform linux/amd64 -t prefect-infra-server:local ./server
+  docker run --rm prefect-infra-server:local python -c "import prefect, sqlalchemy; print(prefect.__version__, sqlalchemy.__version__)"
+
+  GAR_TOKEN=$(gcloud auth print-access-token) \
+    docker build --platform linux/amd64 --secret id=gar_token,env=GAR_TOKEN -t prefect-infra-worker:local ./worker-gcp
+  docker run --rm prefect-infra-worker:local python -c "import prefect, prefect_gcp, google.auth; from prefect.client.iap_auth import IAPAuth; print(prefect.__version__, prefect_gcp.__version__)"
+  ```
+
+### 8.5 Commit, push, and open a PR
+- [ ] Commit and push:
+  ```bash
+  git add server/Dockerfile worker-gcp/Dockerfile
+  git commit -m "Upgrade Prefect to <version>"
+  git push -u origin upgrade/prefect-<version>
+  ```
+- [ ] Open a PR from `upgrade/prefect-<version>` to `main` in `curento/prefect-infra`. Do not merge until `development` is verified (section 8.8).
+
+### 8.6 Build and deploy to `development`
+- [ ] Dispatch [Full Release (Dispatch)](https://github.com/curento/prefect-infra/actions/workflows/full-release-dispatch.yaml):
+  - **Use workflow from:** `upgrade/prefect-<version>`
+  - **environment:** `development`
+- [ ] Record the exact **`<RELEASE_TAG>`** from the build job output. Promote this same tag later without rebuilding.
+
+### 8.7 Verify `development` (`ppx-ds-d-core-dc32`)
+- [ ] **Revisions:** [Cloud Run `prefect` revisions](https://console.cloud.google.com/run/detail/europe-north1/prefect/revisions?project=ppx-ds-d-core-dc32). The new revision is healthy and serving 100% of traffic. All three containers (`cloud-sql-proxy`, `server`, `worker-cloud-run`) are running with no crash loops.
+- [ ] **Server logs:** [Cloud Run logs](https://console.cloud.google.com/run/detail/europe-north1/prefect/logs?project=ppx-ds-d-core-dc32). Alembic migrations completed, no SQLAlchemy scheduler errors, and `/api/admin/version` responds normally.
+- [ ] **Worker logs:** `worker-cloud-run` connects to `http://localhost:4200/api` and polls `Cloud run work pool` (`cloud-run-v2`) with no import or auth errors.
+- [ ] **UI:** Open [https://prefect.dev.data.curentobank.com](https://prefect.dev.data.curentobank.com). Check Work Pools, Deployments, Flow Runs, and Blocks. Open an existing block to confirm `$ref` rendering works.
+- [ ] **IAP access:** From a machine with `PREFECT_API_URL=https://prefect.dev.data.curentobank.com/api` and `PREFECT_API_IAP_ENABLED=true`, run `prefect work-pool ls`. Expect no 401 or 403 from IAP, and WebSocket event and log streaming should connect.
+- [ ] **Smoke flow run:** Trigger a small, non-destructive deployment on `Cloud run work pool`. Confirm the Cloud Run Job reaches `Completed` and its logs appear in the UI.
+- [ ] **Aikido re-scan:** Confirm the `prefect-infra-server` and `prefect-infra-worker-gcp` images for `<RELEASE_TAG>` clear the target CVEs.
+
+### 8.8 Merge and promote to `non-production` (`ppx-ds-s-core-57ca`)
+- [ ] Merge the `curento/prefect-infra` PR into `main`.
+- [ ] If `main` gets a new commit SHA, run **Full Release (Dispatch)** on `main` with `environment: development` once, so the verified tag matches `main`.
+- [ ] Dispatch [Deploy to Cloud Run (Dispatch)](https://github.com/curento/prefect-infra/actions/workflows/deploy-to-cloud-run-dispatch.yaml):
+  - **Use workflow from:** `main`
+  - **release-tag:** `<RELEASE_TAG>`
+  - **environment:** `non-production`
+- [ ] Verify `non-production` the same way as `development`, using [https://prefect.stage.data.curentobank.com](https://prefect.stage.data.curentobank.com) and [Cloud Run `prefect` (`ppx-ds-s-core-57ca`)](https://console.cloud.google.com/run/detail/europe-north1/prefect/revisions?project=ppx-ds-s-core-57ca). Confirm one full scheduler tick with clean logs and one staging flow run that completes.
+
+### 8.9 Promote to `production` (`ppx-ds-p-core-07f4`)
+- [ ] Capture the current production revision and deploy tag (section 7.1). Write them down for rollback.
+- [ ] Dispatch [Deploy to Cloud Run (Dispatch)](https://github.com/curento/prefect-infra/actions/workflows/deploy-to-cloud-run-dispatch.yaml) on `main`:
+  - **release-tag:** `<RELEASE_TAG>` (same tag verified in `development` and `non-production`)
+  - **environment:** `production`
+- [ ] Verify as in section 7.3. Watch logs for 5–10 minutes across several scheduler ticks.
+- [ ] If anything breaks, roll back using section 7.4 (Option A: traffic shift, or Option B: redeploy the previous tag).
+
+---
+
+## 9. Rollout Record: Prefect `3.9.6` (2026-12-10)
+
+Final state of the `3.9.6` rollout. Use it as the reference for rollback and audits.
+
+| Stage | GCP Project | Release Tag | Cloud Run Revision | Traffic | Status |
+|---|---|---|---|---|---|
+| Artifact publishing | `ppx-prj-c-artifacts-49d7` | `3.9.6` | — | — | Published (`prefect`, `prefect-dbt` `0.8.1`, `prefect-gcp` `0.7.0`) |
+| Development (verify build) | `ppx-ds-d-core-dc32` | `789fe3f` (PR head) | `prefect-00011-s9n` | 100% (replaced) | Verified, smoke run green |
+| Development (rebuilt from `main`) | `ppx-ds-d-core-dc32` | `4646b86` | `prefect-00012-4cl` | 100% | Smoke run green |
+| Non-production | `ppx-ds-s-core-57ca` | `4646b86` | `prefect-00010-g2k` | 100% | Verified, staging flow run green |
+| Production | `ppx-ds-p-core-07f4` | `4646b86` | `prefect-00010-45q` | 100% | Live, reported green |
+
+**Rollback baseline (production before this rollout):** revision `prefect-00009-z2f`, release tag `70fe3fa`.
+
+**Notes:**
+- `prefect-shell` `0.3.7` was not re-uploaded during the `3.9.6` release. The registry already had that version from 2026-10-28, so the upload was rejected as a duplicate. Confirm the content matches before the next release.
+- Both `prefect-infra` deploys ran from `main` after PR [#15](https://github.com/curento/prefect-infra/pull/15) was merged (merge commit `4646b86`).
+- Image digests for `4646b86` matched in `non-production` and `production` (server `sha256:02131bb4...`, worker `sha256:2cb5e226...`).
