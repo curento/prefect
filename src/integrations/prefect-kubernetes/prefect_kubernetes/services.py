@@ -5,12 +5,12 @@ from typing import Any, Dict, Optional
 from kubernetes_asyncio.client.models import V1DeleteOptions, V1Service, V1ServiceList
 
 from prefect import task
-from prefect_kubernetes.credentials import KubernetesCredentials
+from prefect_kubernetes.credentials import BaseKubernetesCredentials
 
 
 @task
 async def create_namespaced_service(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     new_service: V1Service,
     namespace: Optional[str] = "default",
     **kube_kwargs: Optional[Dict[str, Any]],
@@ -18,7 +18,7 @@ async def create_namespaced_service(
     """Create a namespaced Kubernetes service.
 
     Args:
-        kubernetes_credentials: A `KubernetesCredentials` block used to generate a
+        kubernetes_credentials: A `BaseKubernetesCredentials` block used to generate a
             `CoreV1Api` client.
         new_service: A `V1Service` object representing the service to create.
         namespace: The namespace to create the service in.
@@ -53,7 +53,7 @@ async def create_namespaced_service(
 
 @task
 async def delete_namespaced_service(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     service_name: str,
     delete_options: Optional[V1DeleteOptions] = None,
     namespace: Optional[str] = "default",
@@ -62,7 +62,7 @@ async def delete_namespaced_service(
     """Delete a namespaced Kubernetes service.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block for creating
+        kubernetes_credentials: `BaseKubernetesCredentials` block for creating
             authenticated Kubernetes API clients.
         service_name: The name of the service to delete.
         delete_options: A `V1DeleteOptions` object representing the options to
@@ -99,14 +99,14 @@ async def delete_namespaced_service(
 
 @task
 async def list_namespaced_service(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     namespace: Optional[str] = "default",
     **kube_kwargs: Optional[Dict[str, Any]],
 ) -> V1ServiceList:
     """List namespaced Kubernetes services.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block for creating
+        kubernetes_credentials: `BaseKubernetesCredentials` block for creating
             authenticated Kubernetes API clients.
         namespace: The namespace to list services from.
         **kube_kwargs: Optional extra keyword arguments to pass to the Kubernetes API.
@@ -137,7 +137,7 @@ async def list_namespaced_service(
 
 @task
 async def patch_namespaced_service(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     service_name: str,
     service_updates: V1Service,
     namespace: Optional[str] = "default",
@@ -146,7 +146,7 @@ async def patch_namespaced_service(
     """Patch a namespaced Kubernetes service.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block for creating
+        kubernetes_credentials: `BaseKubernetesCredentials` block for creating
             authenticated Kubernetes API clients.
         service_name: The name of the service to patch.
         service_updates: A `V1Service` object representing patches to `service_name`.
@@ -184,7 +184,7 @@ async def patch_namespaced_service(
 
 @task
 async def read_namespaced_service(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     service_name: str,
     namespace: Optional[str] = "default",
     **kube_kwargs: Optional[Dict[str, Any]],
@@ -192,7 +192,7 @@ async def read_namespaced_service(
     """Read a namespaced Kubernetes service.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block for creating
+        kubernetes_credentials: `BaseKubernetesCredentials` block for creating
             authenticated Kubernetes API clients.
         service_name: The name of the service to read.
         namespace: The namespace to read the service from.
@@ -226,7 +226,7 @@ async def read_namespaced_service(
 
 @task
 async def replace_namespaced_service(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     service_name: str,
     new_service: V1Service,
     namespace: Optional[str] = "default",
@@ -235,7 +235,7 @@ async def replace_namespaced_service(
     """Replace a namespaced Kubernetes service.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block for creating
+        kubernetes_credentials: `BaseKubernetesCredentials` block for creating
             authenticated Kubernetes API clients.
         service_name: The name of the service to replace.
         new_service: A `V1Service` object representing the new service.

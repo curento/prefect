@@ -218,6 +218,12 @@ class FlowRunState(Base):
                 cls.timestamp.desc(),
                 unique=True,
             ),
+            sa.Index(
+                "ix_flow_run_state__type_name_timestamp",
+                cls.type,
+                cls.name,
+                cls.timestamp,
+            ).ddl_if(dialect="sqlite"),
         )
 
 
@@ -282,6 +288,12 @@ class TaskRunState(Base):
                 cls.timestamp.desc(),
                 unique=True,
             ),
+            sa.Index(
+                "ix_task_run_state__type_name_timestamp",
+                cls.type,
+                cls.name,
+                cls.timestamp,
+            ).ddl_if(dialect="sqlite"),
         )
 
 
@@ -935,6 +947,7 @@ class Log(Base):
     level: Mapped[int] = mapped_column(sa.SmallInteger, index=True)
     flow_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(index=True)
     task_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(index=True)
+    worker_id: Mapped[Optional[uuid.UUID]]
     message: Mapped[str] = mapped_column(sa.Text)
 
     # The client-side timestamp of this logged statement.

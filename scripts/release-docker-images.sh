@@ -323,10 +323,10 @@ build_and_push_image() {
     if [[ "$flavor" == "-conda" ]]; then
         build_args+=("--build-arg" "BASE_IMAGE=prefect-conda")
     elif [[ "$flavor" == "-kubernetes" ]]; then
-        build_args+=("--build-arg" "PREFECT_EXTRAS=[redis,kubernetes,iap-auth]")
+        build_args+=("--build-arg" "PREFECT_EXTRAS=[redis,kubernetes,gcp-iap]")
     else
-        # Default build includes iap-auth for GCP compatibility
-        build_args+=("--build-arg" "PREFECT_EXTRAS=[redis,client,otel,iap-auth]")
+        # Default build includes gcp-iap for GCP compatibility
+        build_args+=("--build-arg" "PREFECT_EXTRAS=[redis,client,otel,gcp-iap]")
     fi
     
     # Generate tags early so they can be printed in dry-run

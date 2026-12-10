@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import multiprocessing
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -307,6 +308,127 @@ def test_concurrent_cleanup_does_not_evict_replacement(monkeypatch: pytest.Monke
         current.drain()
 
 
+def test_drain_all_does_not_wait_for_a_service_being_created():
+    # `instance()` holds `_instance_lock` while creating a service, which can wait
+    # on the `logging` module lock, and `APILogHandler.flush` calls `drain_all`
+    # while `logging.shutdown` holds that lock
+    creating = threading.Event()
+    release = threading.Event()
+
+    class SlowService(MockService):
+        def __init__(self) -> None:
+            creating.set()
+            # Stands in for `logging.getLogger` waiting on the logging lock
+            assert release.wait(10)
+            super().__init__()
+
+    existing = MockService.instance()
+    existing.send(1)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        creation = executor.submit(SlowService.instance)
+        try:
+            assert creating.wait(5)
+            executor.submit(MockService.drain_all).result(timeout=5)
+        finally:
+            release.set()
+        created = creation.result(timeout=5)
+
+    MockService.mock.assert_called_once_with(existing, 1)
+
+    # The service that was being created is handed out running
+    created.send(2)
+    created.drain()
+    MockService.mock.assert_called_with(created, 2)
+
+
+def test_drain_all_does_not_drain_a_service_that_is_still_starting():
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowStartService(MockService):
+        def start(self) -> None:
+            super().start()
+            started.set()
+            # Block before `instance()` hands this service to its caller
+            assert release.wait(10)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        creation = executor.submit(SlowStartService.instance)
+        try:
+            assert started.wait(5)
+            MockService.drain_all(timeout=5)
+        finally:
+            release.set()
+        created = creation.result(timeout=5)
+
+    created.send(1)
+    created.drain()
+    MockService.mock.assert_called_once_with(created, 1)
+
+
+class CountingLock:
+    """A lock that counts the threads that have tried to acquire it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.waiting = 0
+
+    def __enter__(self) -> None:
+        self.waiting += 1
+        self.lock.acquire()
+
+    def __exit__(self, *args: object) -> None:
+        self.lock.release()
+
+    def wait_for_waiters(self, count: int) -> None:
+        deadline = time.monotonic() + 5
+        while self.waiting < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert self.waiting == count
+
+
+def test_instance_during_drain_all_returns_a_new_service(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    draining = MockService.instance()
+    lock = CountingLock()
+    monkeypatch.setattr(draining, "_lock", lock)
+
+    # Hold the instance lock so that `drain_all` blocks before it stops the service
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with lock.lock:
+            drain = executor.submit(MockService.drain_all)
+            lock.wait_for_waiters(1)
+            replacement = MockService.instance()
+        drain.result(timeout=5)
+
+    assert replacement is not draining
+    replacement.send(1)
+    replacement.drain()
+    MockService.mock.assert_called_once_with(replacement, 1)
+
+
+def test_concurrent_drains_stop_a_service_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    instance = MockService.instance()
+    lock = CountingLock()
+    monkeypatch.setattr(instance, "_lock", lock)
+
+    # Hold the instance lock until both drains have checked that the instance is
+    # not stopped yet
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        with lock.lock:
+            drains = [executor.submit(instance.drain) for _ in range(2)]
+            lock.wait_for_waiters(2)
+        for drain in drains:
+            drain.result(timeout=5)
+
+    # A second stop signal would be left in the queue
+    assert instance._queue.unfinished_tasks == 0
+
+
 def test_instance_cache_lock_is_reset_after_fork(monkeypatch: pytest.MonkeyPatch):
     class ForkedService(MockService):
         _instance_cache_lock = threading.Lock()
@@ -322,6 +444,40 @@ def test_instance_cache_lock_is_reset_after_fork(monkeypatch: pytest.MonkeyPatch
     instance.send(1)
     instance.drain()
     instance.mock.assert_called_once_with(instance, 1)
+
+
+def test_drain_after_reset_for_fork_does_not_error():
+    instance = MockService.instance()
+    instance.send(1)
+    instance.drain()
+
+    # Simulates the state of an inherited service in a forked child process
+    instance.reset_for_fork()
+
+    assert instance.drain(at_exit=True) is False
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="Requires the fork start method",
+)
+@pytest.mark.filterwarnings(
+    # Python 3.15 warns when a multi-threaded process calls fork(); the running
+    # service thread makes this process multi-threaded by design
+    "ignore:This process .* is multi-threaded, use of fork:DeprecationWarning"
+)
+def test_forked_child_exits_cleanly_with_running_service():
+    instance = MockService.instance()
+    instance.send(1)
+
+    try:
+        process = multiprocessing.get_context("fork").Process(target=int)
+        process.start()
+        process.join(timeout=10)
+
+        assert process.exitcode == 0
+    finally:
+        instance.drain()
 
 
 def test_send_one():

@@ -718,7 +718,9 @@ async def test_create_then_read_deployment(prefect_client, storage_document_id):
 
     flow_id = await prefect_client.create_flow(foo)
     schedule = DeploymentScheduleCreate(
-        schedule=IntervalSchedule(interval=timedelta(days=1))
+        schedule=IntervalSchedule(
+            interval=timedelta(days=1), anchor_date=DateTime(2020, 1, 1)
+        )
     )
 
     deployment_id = await prefect_client.create_deployment(
@@ -2207,6 +2209,26 @@ class TestWorkPools:
         updated_work_pool = await prefect_client.read_work_pool(work_pool.name)
         assert updated_work_pool.type == work_pool.type
 
+    async def test_create_work_pool_unsupported_by_plan(self, cloud_client):
+        with respx.mock(
+            base_url=PREFECT_CLOUD_API_URL.value(), using="httpx"
+        ) as router:
+            create_route = router.post("/work_pools/").mock(
+                return_value=httpx.Response(
+                    403,
+                    json={
+                        "detail": "Your plan does not support work pools of this type."
+                    },
+                )
+            )
+
+            with pytest.raises(prefect.exceptions.ObjectUnsupported):
+                await cloud_client.create_work_pool(
+                    work_pool=WorkPoolCreate(name="test-pool", type="ecs:push")
+                )
+
+            assert create_route.called
+
     async def test_update_work_pool(self, prefect_client):
         work_pool = await prefect_client.create_work_pool(
             work_pool=WorkPoolCreate(name="test-pool-1")
@@ -3088,6 +3110,28 @@ class TestPrefectClientDeploymentSchedules:
         )
         assert result[0].active is True
 
+    async def test_create_deployment_keeps_paused_schedule_paused(
+        self, prefect_client: PrefectClient, deployment: DeploymentResponse
+    ):
+        """Regression test for https://github.com/PrefectHQ/prefect/issues/19302"""
+        await prefect_client.update_deployment_schedule(
+            deployment.id, deployment.schedules[0].id, active=False
+        )
+
+        # upsert the same schedule without setting `active` or `anchor_date`
+        await prefect_client.create_deployment(
+            flow_id=deployment.flow_id,
+            name=deployment.name,
+            schedules=[
+                DeploymentScheduleCreate(
+                    schedule=IntervalSchedule(interval=timedelta(days=1))
+                )
+            ],
+        )
+
+        (schedule,) = await prefect_client.read_deployment_schedules(deployment.id)
+        assert schedule.active is False
+
     async def test_update_deployment_schedule_only_active(
         self, deployment, prefect_client
     ):
@@ -3499,6 +3543,35 @@ class TestSyncClient:
         assert state.is_completed()
         assert state.message == "Test!"
         assert state.state_details.flow_run_id == flow_run_id
+
+    def test_create_deployment_keeps_paused_schedule_paused(
+        self, sync_prefect_client: SyncPrefectClient
+    ):
+        """Regression test for https://github.com/PrefectHQ/prefect/issues/19302"""
+        flow_id = sync_prefect_client.create_flow(flow(lambda: None, name="foo"))
+
+        def upsert() -> UUID:
+            # leave out `active` and `anchor_date`
+            return sync_prefect_client.create_deployment(
+                flow_id=flow_id,
+                name="test-deployment",
+                schedules=[
+                    DeploymentScheduleCreate(
+                        schedule=IntervalSchedule(interval=timedelta(days=1))
+                    )
+                ],
+            )
+
+        deployment_id = upsert()
+        (schedule,) = sync_prefect_client.read_deployment(deployment_id).schedules
+        sync_prefect_client.update_deployment_schedule(
+            deployment_id, schedule.id, active=False
+        )
+
+        upsert()
+
+        (schedule,) = sync_prefect_client.read_deployment(deployment_id).schedules
+        assert schedule.active is False
 
     def test_read_server_default_result_storage(self, sync_prefect_client):
         configuration = sync_prefect_client.read_server_default_result_storage()

@@ -2,18 +2,23 @@
 
 from asyncio import sleep
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Type, Union
+from typing import Any, Callable, Dict, Optional, Type, Union, get_args
 
 import yaml
 from kubernetes_asyncio.client.models import V1DeleteOptions, V1Job, V1JobList, V1Status
-from pydantic import Field
+from pydantic import Field, field_validator
 from typing_extensions import Self, TypeAlias
 
 from prefect import task
 from prefect._internal.compatibility.async_dispatch import async_dispatch
 from prefect._internal.concurrency.api import create_call, from_sync
-from prefect.blocks.abstract import JobBlock, JobRun
-from prefect_kubernetes.credentials import KubernetesCredentials
+from prefect.blocks.abstract import CredentialsBlock, JobBlock, JobRun
+from prefect.utilities.dispatch import lookup_type
+from prefect_kubernetes.credentials import (
+    BaseKubernetesCredentials,
+    KubernetesApiKeyCredentials,
+    KubernetesCredentials,
+)
 from prefect_kubernetes.exceptions import KubernetesJobTimeoutError
 from prefect_kubernetes.pods import list_namespaced_pod, read_namespaced_pod_log
 
@@ -31,7 +36,7 @@ def _get_pod_selector(v1_job: V1Job) -> str:
 
 @task
 async def create_namespaced_job(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     new_job: Union[V1Job, Dict[str, Any]],
     namespace: Optional[str] = "default",
     **kube_kwargs: Dict[str, Any],
@@ -39,7 +44,7 @@ async def create_namespaced_job(
     """Task for creating a namespaced Kubernetes job.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block
+        kubernetes_credentials: `BaseKubernetesCredentials` block
             holding authentication needed to generate the required API client.
         new_job: A Kubernetes `V1Job` specification.
         namespace: The Kubernetes namespace to create this job in.
@@ -75,7 +80,7 @@ async def create_namespaced_job(
 
 @task
 async def delete_namespaced_job(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     job_name: str,
     delete_options: Optional[V1DeleteOptions] = None,
     namespace: Optional[str] = "default",
@@ -84,7 +89,7 @@ async def delete_namespaced_job(
     """Task for deleting a namespaced Kubernetes job.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block
+        kubernetes_credentials: `BaseKubernetesCredentials` block
             holding authentication needed to generate the required API client.
         job_name: The name of a job to delete.
         delete_options: A Kubernetes `V1DeleteOptions` object.
@@ -125,14 +130,14 @@ async def delete_namespaced_job(
 
 @task
 async def list_namespaced_job(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     namespace: Optional[str] = "default",
     **kube_kwargs: Dict[str, Any],
 ) -> V1JobList:
     """Task for listing namespaced Kubernetes jobs.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block
+        kubernetes_credentials: `BaseKubernetesCredentials` block
             holding authentication needed to generate the required API client.
         namespace: The Kubernetes namespace to list jobs from.
         **kube_kwargs: Optional extra keyword arguments to pass to the
@@ -165,7 +170,7 @@ async def list_namespaced_job(
 
 @task
 async def patch_namespaced_job(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     job_name: str,
     job_updates: V1Job,
     namespace: Optional[str] = "default",
@@ -174,7 +179,7 @@ async def patch_namespaced_job(
     """Task for patching a namespaced Kubernetes job.
 
     Args:
-        kubernetes_credentials: KubernetesCredentials block
+        kubernetes_credentials: BaseKubernetesCredentials block
             holding authentication needed to generate the required API client.
         job_name: The name of a job to patch.
         job_updates: A Kubernetes `V1Job` specification.
@@ -218,7 +223,7 @@ async def patch_namespaced_job(
 
 @task
 async def read_namespaced_job(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     job_name: str,
     namespace: Optional[str] = "default",
     **kube_kwargs: Dict[str, Any],
@@ -226,7 +231,7 @@ async def read_namespaced_job(
     """Task for reading a namespaced Kubernetes job.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block
+        kubernetes_credentials: `BaseKubernetesCredentials` block
             holding authentication needed to generate the required API client.
         job_name: The name of a job to read.
         namespace: The Kubernetes namespace to read this job in.
@@ -264,7 +269,7 @@ async def read_namespaced_job(
 
 @task
 async def replace_namespaced_job(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     job_name: str,
     new_job: V1Job,
     namespace: Optional[str] = "default",
@@ -273,7 +278,7 @@ async def replace_namespaced_job(
     """Task for replacing a namespaced Kubernetes job.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block
+        kubernetes_credentials: `BaseKubernetesCredentials` block
             holding authentication needed to generate the required API client.
         job_name: The name of a job to replace.
         new_job: A Kubernetes `V1Job` specification.
@@ -311,7 +316,7 @@ async def replace_namespaced_job(
 
 @task
 async def read_namespaced_job_status(
-    kubernetes_credentials: KubernetesCredentials,
+    kubernetes_credentials: BaseKubernetesCredentials,
     job_name: str,
     namespace: Optional[str] = "default",
     **kube_kwargs: Dict[str, Any],
@@ -319,7 +324,7 @@ async def read_namespaced_job_status(
     """Task for fetching status of a namespaced Kubernetes job.
 
     Args:
-        kubernetes_credentials: `KubernetesCredentials` block
+        kubernetes_credentials: `BaseKubernetesCredentials` block
             holding authentication needed to generate the required API client.
         job_name: The name of a job to fetch status for.
         namespace: The Kubernetes namespace to fetch status of job in.
@@ -429,10 +434,12 @@ class KubernetesJobRun(JobRun[Dict[str, Any]]):
                 **self._kubernetes_job.api_kwargs,
             )
 
-            job_is_terminal = any(
-                condition.type in ("Complete", "Failed") and condition.status == "True"
+            true_condition_types = {
+                condition.type
                 for condition in v1_job.status.conditions or []
-            )
+                if condition.status == "True"
+            }
+            job_is_terminal = bool(true_condition_types & {"Complete", "Failed"})
 
             for pod in v1_pod_list.items:
                 pod_name = pod.metadata.name
@@ -457,33 +464,30 @@ class KubernetesJobRun(JobRun[Dict[str, Any]]):
                     **self._kubernetes_job.api_kwargs,
                 )
 
-            if v1_job.status.active:
+            # Only `Complete` and `Failed` are terminal. Interim conditions such as
+            # `SuccessCriteriaMet` and `FailureTarget` (Kubernetes 1.31+) can be
+            # observed before the terminal condition is set, so keep polling.
+            if "Complete" in true_condition_types:
+                self._completed = True
+                self.logger.info(
+                    f"Job {v1_job.metadata.name!r} has "
+                    f"completed with {v1_job.status.succeeded} pods."
+                )
+            elif "Failed" in true_condition_types:
+                failed_conditions = [
+                    condition.reason
+                    for condition in v1_job.status.conditions
+                    if condition.type == "Failed"
+                ]
+                raise RuntimeError(
+                    f"Job {v1_job.metadata.name!r} failed due to "
+                    f"{failed_conditions}, check the Kubernetes pod logs "
+                    f"for more information."
+                )
+            else:
                 await sleep(self._kubernetes_job.interval_seconds)
                 if self._kubernetes_job.timeout_seconds:
                     elapsed_time += self._kubernetes_job.interval_seconds
-            elif v1_job.status.conditions:
-                final_completed_conditions = [
-                    condition.type == "Complete"
-                    for condition in v1_job.status.conditions
-                    if condition.status == "True"
-                ]
-                if final_completed_conditions and any(final_completed_conditions):
-                    self._completed = True
-                    self.logger.info(
-                        f"Job {v1_job.metadata.name!r} has "
-                        f"completed with {v1_job.status.succeeded} pods."
-                    )
-                elif final_completed_conditions:
-                    failed_conditions = [
-                        condition.reason
-                        for condition in v1_job.status.conditions
-                        if condition.type == "Failed"
-                    ]
-                    raise RuntimeError(
-                        f"Job {v1_job.metadata.name!r} failed due to "
-                        f"{failed_conditions}, check the Kubernetes pod logs "
-                        f"for more information."
-                    )
 
         if self._kubernetes_job.delete_after_completion:
             await self._cleanup()
@@ -555,10 +559,47 @@ class KubernetesJob(JobBlock):
         description="Additional arguments to include in Kubernetes API calls.",
         examples=[{"pretty": "true"}],
     )
-    credentials: KubernetesCredentials = Field(
+    credentials: Union[KubernetesApiKeyCredentials, KubernetesCredentials] = Field(
         default_factory=KubernetesCredentials,
         description="The credentials to configure a client from.",
     )
+
+    @field_validator("credentials", mode="before")
+    @classmethod
+    def validate_credentials(cls, value: Any) -> Any:
+        """Resolve dict payloads into the matching Kubernetes credentials block."""
+        if isinstance(value, dict):
+            value = value.copy()
+            block_type_slug = value.pop("block_type_slug", None)
+            if block_type_slug:
+                credential_classes = (
+                    lookup_type(CredentialsBlock, dispatch_key=block_type_slug),
+                )
+            else:
+                api_key_fields = set(KubernetesApiKeyCredentials.model_fields) - set(
+                    KubernetesCredentials.model_fields
+                )
+                if api_key_fields.intersection(value):
+                    credential_classes = (KubernetesApiKeyCredentials,)
+                else:
+                    credential_classes = get_args(
+                        cls.model_fields["credentials"].annotation
+                    )
+
+            for credentials_cls in credential_classes:
+                try:
+                    return credentials_cls(**value)
+                except ValueError:
+                    pass
+
+            valid_classes = ", ".join(c.__name__ for c in credential_classes)
+            raise ValueError(
+                f"Invalid credentials data: does not match any credential type. "
+                f"Valid types: {valid_classes}"
+            )
+
+        return value
+
     delete_after_completion: bool = Field(
         default=True,
         description="Whether to delete the job after it has completed.",
@@ -579,7 +620,7 @@ class KubernetesJob(JobBlock):
     _block_type_name = "Kubernetes Job"
     _block_type_slug = "k8s-job"
     _logo_url = "https://raw.githubusercontent.com/PrefectHQ/prefect/420d0d6a78bb6df1fc18bcf188fdad43c1d22ea9/assets/block-logos/kubernetes.png"  # noqa: E501
-    _documentation_url = "https://docs.prefect.io/integrations/prefect-kubernetes"  # noqa
+    _documentation_url = "https://www.prefect.io/docs/integrations/prefect-kubernetes"  # noqa
 
     async def atrigger(self):
         """Async implementation: create a Kubernetes job and return a
