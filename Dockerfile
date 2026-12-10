@@ -9,9 +9,9 @@ ARG BASE_IMAGE=python:${PYTHON_VERSION}-slim
 # The version used to build the Python distributable.
 ARG BUILD_PYTHON_VERSION=3.11
 # The version used to build the V1 UI distributable.
-ARG NODE_VERSION=20.20.2
+ARG NODE_VERSION=26.13.1
 # The version used to build the V2 UI distributable (requires Node 22+).
-ARG NODE_V2_VERSION=22.23.2
+ARG NODE_V2_VERSION=26.13.1
 # SQLite version — must match the tag published to prefecthq/prefect-sqlite on DockerHub
 # See Dockerfile.sqlite-builder and .github/workflows/sqlite-builder.yaml
 ARG SQLITE_VERSION=3.50.4
@@ -87,7 +87,7 @@ RUN echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries && \
     (echo "ERROR: git version must be >= 1:2.47.3" && exit 1)
 
 # Install UV from official image - pin to specific version for build caching
-COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /bin/uv
 
 # Copy the repository in; requires full git history for versions to generate correctly
 COPY . ./
@@ -111,6 +111,11 @@ RUN uv export --frozen --no-dev --all-extras --no-emit-project --no-hashes -o di
 # Setup a base final image from miniconda
 FROM continuumio/miniconda3:26.7.1 AS prefect-conda
 
+RUN --mount=from=ghcr.io/astral-sh/uv:0.13.10,source=/uv,target=/tmp/uv \
+    /tmp/uv pip install --python /opt/conda/bin/python --upgrade \
+        "certifi>=2026.10.19" "pip>=26.2.2" && \
+    conda update --name base --yes ca-certificates
+
 # Create a new conda environment with our required Python version
 ARG PYTHON_VERSION
 RUN conda create \
@@ -118,6 +123,7 @@ RUN conda create \
     --name prefect
 
 # Use the prefect environment by default
+ENV PATH=/opt/conda/envs/prefect/bin:$PATH
 RUN echo "conda activate prefect" >> ~/.bashrc
 SHELL ["/bin/bash", "--login", "-c"]
 
@@ -159,7 +165,7 @@ RUN echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries && \
     apt-get install --no-install-recommends -y \
     tini=0.19.* \
     build-essential \
-    git \
+    ca-certificates \
     media-types \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
@@ -187,7 +193,10 @@ COPY --from=sqlite-builder /usr/local/lib/pkgconfig/sqlite3.pc /usr/local/lib/pk
 RUN ldconfig
 
 # Install UV from official image - pin to specific version for build caching
-COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /bin/uv
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --upgrade "pip>=26.2.2"
 
 # Extras to include during installation
 ARG PREFECT_EXTRAS=[redis,client,otel]
@@ -215,8 +224,20 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     [ -z "${EXTRA_PIP_PACKAGES:-""}" ] || UV_COMPILE_BYTECODE=1 uv pip install "${EXTRA_PIP_PACKAGES}"
 
 # Smoke test
+RUN --mount=type=bind,source=scripts/check_image_ca_trust.py,target=/tmp/check_image_ca_trust.py \
+    python /tmp/check_image_ca_trust.py && \
+    if [ -x /opt/conda/bin/python ]; then /opt/conda/bin/python /tmp/check_image_ca_trust.py; fi
+
 RUN prefect version
 
 # Setup entrypoint
 COPY scripts/entrypoint.sh ./entrypoint.sh
+RUN if ! getent passwd prefect && ! getent passwd 1001; then \
+        useradd --uid 1001 --gid 0 --create-home --home-dir /home/prefect prefect; \
+    fi && \
+    chgrp -R 0 /opt/prefect && chmod -R g=u /opt/prefect && \
+    user_home=$( (getent passwd prefect || getent passwd 1001) | cut -d: -f6) && \
+    if [ -d "$user_home" ] && [ "$user_home" != / ] && [ "$user_home" != /root ]; then \
+        chgrp -R 0 "$user_home" && chmod -R g=u "$user_home"; \
+    fi
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/opt/prefect/entrypoint.sh"]

@@ -11,6 +11,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 import orjson
+import pydantic_core
 import sqlalchemy as sa
 from docket import Depends as DocketDepends
 from docket import Docket, Retry
@@ -33,8 +34,8 @@ from prefect._internal.compatibility.starlette import status
 from prefect.logging import get_logger
 from prefect.server.api.run_history import run_history
 from prefect.server.api.validation import validate_job_variables_for_deployment_flow_run
-from prefect.server.api.workers import WorkerLookups
-from prefect.server.database import PrefectDBInterface, provide_database_interface
+from prefect.server.api.workers import WorkerLookups, provide_worker_lookups
+from prefect.server.database import PrefectDBInterface, aprovide_database_interface
 from prefect.server.exceptions import FlowRunGraphTooLarge
 from prefect.server.models.flow_runs import (
     DependencyResult,
@@ -67,6 +68,21 @@ if TYPE_CHECKING:
 logger: "logging.Logger" = get_logger("server.api")
 
 router: PrefectRouter = PrefectRouter(prefix="/flow_runs", tags=["Flow Runs"])
+
+
+def _json_response(content: Any) -> Response:
+    """
+    Serialize already JSON-compatible `content` into a JSON response.
+
+    orjson is much faster than the FastAPI encoder, but it rejects integers
+    outside of the 64-bit range. Flow run parameters are arbitrary user data, so
+    fall back to pydantic-core, which supports arbitrarily large integers.
+    """
+    try:
+        body = orjson.dumps(content)
+    except TypeError:
+        body = pydantic_core.to_json(content)
+    return Response(content=body, media_type="application/json")
 
 
 def _get_request_docket(request: Request) -> Docket | None:
@@ -104,14 +120,16 @@ async def _maybe_schedule_cancelling_timeout_check_for_state(
 async def create_flow_run(
     flow_run: schemas.actions.FlowRunCreate,
     request: Request,
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
     response: Response = None,  # type: ignore
-    created_by: Optional[schemas.core.CreatedBy] = Depends(dependencies.get_created_by),
+    created_by: Optional[schemas.core.CreatedBy] = Depends(
+        dependencies.aget_created_by
+    ),
     orchestration_parameters: Dict[str, Any] = Depends(
         orchestration_dependencies.provide_flow_orchestration_parameters
     ),
-    api_version: str = Depends(dependencies.provide_request_api_version),
-    worker_lookups: WorkerLookups = Depends(WorkerLookups),
+    api_version: str = Depends(dependencies.aprovide_request_api_version),
+    worker_lookups: WorkerLookups = Depends(provide_worker_lookups),
 ) -> schemas.responses.FlowRunResponse:
     """
     Create a flow run. If a flow run with the same flow_id and
@@ -119,7 +137,7 @@ async def create_flow_run(
 
     If no state is provided, the flow run will be created in a PENDING state.
 
-    For more information, see https://docs.prefect.io/v3/concepts/flows.
+    For more information, see https://www.prefect.io/docs/v3/concepts/flows.
     """
     # hydrate the input model into a full flow run / state model
     flow_run_object = schemas.core.FlowRun(
@@ -185,7 +203,7 @@ async def create_flow_run(
 async def update_flow_run(
     flow_run: schemas.actions.FlowRunUpdate,
     flow_run_id: UUID = Path(..., description="The flow run id", alias="id"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> None:
     """
     Updates a flow run.
@@ -243,7 +261,7 @@ async def count_flow_runs(
     deployments: Optional[schemas.filters.DeploymentFilter] = None,
     work_pools: Optional[schemas.filters.WorkPoolFilter] = None,
     work_pool_queues: Optional[schemas.filters.WorkQueueFilter] = None,
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> int:
     """
     Query for flow runs.
@@ -268,7 +286,7 @@ async def average_flow_run_lateness(
     deployments: Optional[schemas.filters.DeploymentFilter] = None,
     work_pools: Optional[schemas.filters.WorkPoolFilter] = None,
     work_pool_queues: Optional[schemas.filters.WorkQueueFilter] = None,
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> Optional[float]:
     """
     Query for average flow-run lateness in seconds.
@@ -340,7 +358,7 @@ async def flow_run_history(
     deployments: Optional[schemas.filters.DeploymentFilter] = None,
     work_pools: Optional[schemas.filters.WorkPoolFilter] = None,
     work_queues: Optional[schemas.filters.WorkQueueFilter] = None,
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> List[schemas.responses.HistoryResponse]:
     """
     Query for flow run history data across a given range and interval.
@@ -372,7 +390,7 @@ async def flow_run_history(
 @router.get("/{id:uuid}")
 async def read_flow_run(
     flow_run_id: UUID = Path(..., description="The flow run id", alias="id"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> schemas.responses.FlowRunResponse:
     """
     Get a flow run by id.
@@ -391,7 +409,7 @@ async def read_flow_run(
 @router.get("/{id:uuid}/graph", tags=["Flow Run Graph"])
 async def read_flow_run_graph_v1(
     flow_run_id: UUID = Path(..., description="The flow run id", alias="id"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> List[DependencyResult]:
     """
     Get a task run dependency map for a given flow run.
@@ -409,7 +427,7 @@ async def read_flow_run_graph_v2(
         default=earliest_possible_datetime(),
         description="Only include runs that start or end after this time.",
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> Graph:
     """
     Get a graph of the tasks and subflow runs for the given flow run
@@ -432,7 +450,7 @@ async def read_flow_run_graph_v2(
 async def resume_flow_run(
     response: Response,
     flow_run_id: UUID = Path(..., description="The flow run id", alias="id"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
     run_input: Optional[dict[str, Any]] = Body(default=None, embed=True),
     flow_policy: type[FlowRunOrchestrationPolicy] = Depends(
         orchestration_dependencies.provide_flow_policy
@@ -443,15 +461,17 @@ async def resume_flow_run(
     orchestration_parameters: Dict[str, Any] = Depends(
         orchestration_dependencies.provide_flow_orchestration_parameters
     ),
-    api_version: str = Depends(dependencies.provide_request_api_version),
-    client_version: Optional[str] = Depends(dependencies.get_prefect_client_version),
+    api_version: str = Depends(dependencies.aprovide_request_api_version),
+    client_version: Optional[str] = Depends(dependencies.aget_prefect_client_version),
 ) -> OrchestrationResult:
     """
     Resume a paused flow run.
     """
     right_now = now("UTC")
 
-    async with db.session_context(begin_transaction=True) as session:
+    async with db.session_context(
+        begin_transaction=True, with_for_update=True
+    ) as session:
         flow_run = await models.flow_runs.read_flow_run(session, flow_run_id)
         state = flow_run.state
 
@@ -565,7 +585,9 @@ async def resume_flow_run(
                 flow_run_input=schemas.core.FlowRunInput(
                     flow_run_id=flow_run_id,
                     key=keyset["response"],
-                    value=orjson.dumps(run_input).decode("utf-8"),
+                    value=pydantic_core.to_json(run_input, inf_nan_mode="null").decode(
+                        "utf-8"
+                    ),
                 ),
             )
 
@@ -583,16 +605,18 @@ async def resume_flow_run(
 
 @router.post("/filter")
 async def read_flow_runs(
-    sort: schemas.sorting.FlowRunSort = Body(schemas.sorting.FlowRunSort.ID_DESC),
+    sort: schemas.sorting.FlowRunSort | None = Body(
+        schemas.sorting.FlowRunSort.ID_DESC
+    ),
     limit: int = dependencies.LimitBody(),
     offset: int = Body(0, ge=0),
-    flows: Optional[schemas.filters.FlowFilter] = None,
-    flow_runs: Optional[schemas.filters.FlowRunFilter] = None,
-    task_runs: Optional[schemas.filters.TaskRunFilter] = None,
-    deployments: Optional[schemas.filters.DeploymentFilter] = None,
-    work_pools: Optional[schemas.filters.WorkPoolFilter] = None,
-    work_pool_queues: Optional[schemas.filters.WorkQueueFilter] = None,
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    flows: schemas.filters.FlowFilter | None = None,
+    flow_runs: schemas.filters.FlowRunFilter | None = None,
+    task_runs: schemas.filters.TaskRunFilter | None = None,
+    deployments: schemas.filters.DeploymentFilter | None = None,
+    work_pools: schemas.filters.WorkPoolFilter | None = None,
+    work_pool_queues: schemas.filters.WorkQueueFilter | None = None,
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> List[schemas.responses.FlowRunResponse]:
     """
     Query for flow runs.
@@ -608,7 +632,7 @@ async def read_flow_runs(
             work_queue_filter=work_pool_queues,
             offset=offset,
             limit=limit,
-            sort=sort,
+            sort=sort or schemas.sorting.FlowRunSort.ID_DESC,
         )
 
         # Instead of relying on fastapi.encoders.jsonable_encoder to convert the
@@ -621,17 +645,14 @@ async def read_flow_runs(
             ).model_dump(mode="json")
             for fr in db_flow_runs
         ]
-        return Response(
-            content=orjson.dumps(encoded),
-            media_type="application/json",
-        )
+        return _json_response(encoded)
 
 
 @router.delete("/{id:uuid}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_flow_run(
     docket: dependencies.Docket,
     flow_run_id: UUID = Path(..., description="The flow run id", alias="id"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> None:
     """
     Delete a flow run by id.
@@ -652,7 +673,7 @@ async def delete_flow_run(
 
 async def delete_flow_run_logs(
     *,
-    db: PrefectDBInterface = DocketDepends(provide_database_interface),
+    db: PrefectDBInterface = DocketDepends(aprovide_database_interface),
     flow_run_id: UUID,
     retry: Retry = Retry(attempts=5, delay=datetime.timedelta(seconds=0.5)),
 ) -> None:
@@ -680,7 +701,7 @@ async def bulk_delete_flow_runs(
         le=BULK_OPERATION_LIMIT,
         description=f"Maximum number of flow runs to delete. Defaults to {BULK_OPERATION_LIMIT}.",
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> FlowRunBulkDeleteResponse:
     """
     Bulk delete flow runs matching the specified filter criteria.
@@ -736,15 +757,15 @@ async def bulk_set_flow_run_state(
         le=BULK_OPERATION_LIMIT,
         description=f"Maximum number of flow runs to update. Defaults to {BULK_OPERATION_LIMIT}.",
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
     flow_policy: type[FlowRunOrchestrationPolicy] = Depends(
         orchestration_dependencies.provide_flow_policy
     ),
     orchestration_parameters: Dict[str, Any] = Depends(
         orchestration_dependencies.provide_flow_orchestration_parameters
     ),
-    api_version: str = Depends(dependencies.provide_request_api_version),
-    client_version: Optional[str] = Depends(dependencies.get_prefect_client_version),
+    api_version: str = Depends(dependencies.aprovide_request_api_version),
+    client_version: Optional[str] = Depends(dependencies.aget_prefect_client_version),
 ) -> FlowRunBulkSetStateResponse:
     """
     Bulk set state for flow runs matching the specified filter criteria.
@@ -829,15 +850,15 @@ async def set_flow_run_state(
             " the state transition. If True, orchestration rules are not applied."
         ),
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
     flow_policy: type[FlowRunOrchestrationPolicy] = Depends(
         orchestration_dependencies.provide_flow_policy
     ),
     orchestration_parameters: Dict[str, Any] = Depends(
         orchestration_dependencies.provide_flow_orchestration_parameters
     ),
-    api_version: str = Depends(dependencies.provide_request_api_version),
-    client_version: Optional[str] = Depends(dependencies.get_prefect_client_version),
+    api_version: str = Depends(dependencies.aprovide_request_api_version),
+    client_version: Optional[str] = Depends(dependencies.aget_prefect_client_version),
 ) -> OrchestrationResult:
     """Set a flow run state, invoking any orchestration rules."""
 
@@ -883,7 +904,7 @@ async def create_flow_run_input(
     key: str = Body(..., description="The input key"),
     value: bytes = Body(..., description="The value of the input"),
     sender: Optional[str] = Body(None, description="The sender of the input"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> None:
     """
     Create a key/value input for a flow run.
@@ -923,7 +944,7 @@ async def filter_flow_run_input(
     exclude_keys: List[str] = Body(
         [], description="Exclude inputs with these keys", embed=True
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> List[schemas.core.FlowRunInput]:
     """
     Filter flow run inputs by key prefix
@@ -942,7 +963,7 @@ async def filter_flow_run_input(
 async def read_flow_run_input(
     flow_run_id: UUID = Path(..., description="The flow run id", alias="id"),
     key: str = Path(..., description="The input key", alias="key"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> PlainTextResponse:
     """
     Create a value from a flow run input
@@ -965,7 +986,7 @@ async def read_flow_run_input(
 async def delete_flow_run_input(
     flow_run_id: UUID = Path(..., description="The flow run id", alias="id"),
     key: str = Path(..., description="The input key", alias="key"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> None:
     """
     Delete a flow run input
@@ -994,7 +1015,7 @@ async def paginate_flow_runs(
     deployments: Optional[schemas.filters.DeploymentFilter] = None,
     work_pools: Optional[schemas.filters.WorkPoolFilter] = None,
     work_pool_queues: Optional[schemas.filters.WorkQueueFilter] = None,
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> FlowRunPaginationResponse:
     """
     Pagination query for flow runs.
@@ -1047,10 +1068,7 @@ async def paginate_flow_runs(
         page=page,
     ).model_dump(mode="json")
 
-    return Response(
-        content=orjson.dumps(response),
-        media_type="application/json",
-    )
+    return _json_response(response)
 
 
 FLOW_RUN_LOGS_DOWNLOAD_PAGE_LIMIT = 1000
@@ -1059,7 +1077,7 @@ FLOW_RUN_LOGS_DOWNLOAD_PAGE_LIMIT = 1000
 @router.get("/{id:uuid}/logs/download")
 async def download_logs(
     flow_run_id: UUID = Path(..., description="The flow run id", alias="id"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> StreamingResponse:
     """
     Download all flow run logs as a CSV file, collecting all logs until there are no more logs to retrieve.
@@ -1080,7 +1098,15 @@ async def download_logs(
         csv_writer = csv.writer(data)
 
         csv_writer.writerow(
-            ["timestamp", "level", "flow_run_id", "task_run_id", "message"]
+            [
+                "timestamp",
+                "level",
+                "flow_run_id",
+                "task_run_id",
+                "message",
+                "worker_id",
+                "worker_name",
+            ]
         )
         data.seek(0)
         yield data.read()
@@ -1092,14 +1118,11 @@ async def download_logs(
 
         async with db.session_context() as session:
             while True:
-                results = await models.logs.read_logs(
+                results = await models.logs.read_flow_run_logs_with_worker_names(
                     session=session,
-                    log_filter=schemas.filters.LogFilter(
-                        flow_run_id={"any_": [flow_run_id]}
-                    ),
+                    flow_run_id=flow_run_id,
                     offset=offset,
                     limit=limit,
-                    sort=schemas.sorting.LogSort.TIMESTAMP_ASC,
                 )
 
                 if not results:
@@ -1107,7 +1130,13 @@ async def download_logs(
 
                 offset += limit
 
-                for log in results:
+                for log, worker_name in results:
+                    # Keep worker names that resemble formulas as text in spreadsheets.
+                    if worker_name and (
+                        worker_name.startswith(("\t", "\r", "\n"))
+                        or worker_name.lstrip().startswith(("=", "+", "-", "@"))
+                    ):
+                        worker_name = f"'{worker_name}"
                     csv_writer.writerow(
                         [
                             log.timestamp,
@@ -1115,6 +1144,8 @@ async def download_logs(
                             log.flow_run_id,
                             log.task_run_id,
                             log.message,
+                            log.worker_id,
+                            worker_name,
                         ]
                     )
                     data.seek(0)
@@ -1137,7 +1168,7 @@ async def download_logs(
 async def update_flow_run_labels(
     flow_run_id: UUID = Path(..., description="The flow run id", alias="id"),
     labels: Dict[str, Any] = Body(..., description="The labels to update"),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> None:
     """
     Update the labels of a flow run.

@@ -781,7 +781,7 @@ class CloudRunWorkerV2(
     job_configuration_variables = CloudRunWorkerV2Variables
     _description = "Execute flow runs within containers on Google Cloud Run (V2 API). Requires a Google Cloud Platform account."  # noqa
     _display_name = "Google Cloud Run V2"
-    _documentation_url = "https://docs.prefect.io/integrations/prefect-gcp"
+    _documentation_url = "https://www.prefect.io/docs/integrations/prefect-gcp"
     _logo_url = "https://images.ctfassets.net/gm98wzqotmnx/4SpnOBvMYkHp6z939MDKP6/549a91bc1ce9afd4fb12c68db7b68106/social-icon-google-cloud-1200-630.png?h=250"  # noqa
 
     async def run(
@@ -968,10 +968,22 @@ class CloudRunWorkerV2(
         job = _get_job()
 
         while not job.is_ready():
-            if not (ready_condition := job.get_ready_condition()):
-                ready_condition = "waiting for condition update"
+            ready_condition = job.get_ready_condition()
 
-            logger.info(f"Current Job Condition: {ready_condition}")
+            if ready_condition.get("state") == "CONDITION_FAILED":
+                # `CONDITION_FAILED` is a terminal state: the job will not
+                # become ready, so there is nothing left to wait for.
+                reason = ready_condition.get("reason", "unknown reason")
+                message = ready_condition.get("message", "no details provided")
+                raise RuntimeError(
+                    f"Cloud Run JobV2 {configuration.job_name} failed to become"
+                    f" ready ({reason}): {message}"
+                )
+
+            logger.info(
+                "Current Job Condition: "
+                f"{ready_condition or 'waiting for condition update'}"
+            )
 
             job = _get_job()
 
